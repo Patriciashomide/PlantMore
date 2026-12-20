@@ -71,7 +71,7 @@ NICE = {"zone": "Zone", "area_ha": "Area (ha)", "mapped_ha": "Mapped (ha)", "wat
         "seedlings": "Seedlings", "trees": "Trees", "trees_per_ha": "Trees per ha", "flight": "Flight",
         "season": "Season", "green_cover_ha": "Green cover (ha)", "green_cover_pct_of_land": "Green cover (% of land)",
         }
-SAT_PAGES = ["Overview", "Vegetation indices", "Change analysis", "Add a site", "About and methods"]
+SAT_PAGES = ["Overview", "Vegetation indices", "Change analysis", "Downloads", "Add a site", "About and methods"]
 PAGES = ["Overview", "Map", "Vegetation indices", "Change analysis", "Trees and species", "Management zones",
          "Planting planner", "Downloads", "Add a site", "About and methods"]
 
@@ -113,7 +113,8 @@ def site_title(key: str) -> str:
 
     t = site_setting(key, "title")   # sites/<key>/site.yaml is the source of truth
     if t:
-        return str(t)
+        t = str(t)
+        return t.title() if t.islower() else t   # "baasi" -> "Baasi"; keep names typed with capitals as they are
     p = RESULTS / key / "site.json"
     if p.exists():
         try:
@@ -1003,7 +1004,7 @@ def class_legend(present):
 def drone_change(key: tuple, _site, fa: str, fb: str):
     lo, hi = sorted([fa, fb])
     land = _site.inside & ~_site.water
-    return S.vegetation_change(_site.cover[lo], _site.cover[hi], land, _site.grid.res)
+    return S.site_change(_site, lo, hi, land)
 
 
 @st.cache_data(show_spinner=False, max_entries=8)
@@ -1025,8 +1026,10 @@ def drone_change_block(key: str, height: int = 520):
         st.info("Choose two different flights in the sidebar to see the change.")
         return
     cls = drone_change((site_key, boundary_name, lo, hi), site, lo, hi)
-    c = st.columns(4)
-    for col, (k, name, _) in zip(c, CHANGE_CLASSES):
+    rf_both = lo in site.rf and hi in site.rf
+    shown_cls = [x for x in CHANGE_CLASSES if not (rf_both and x[0] in (S.DENSER, S.THINNER))]
+    c = st.columns(len(shown_cls))
+    for col, (k, name, _) in zip(c, shown_cls):
         col.metric(name, f"{(cls == k).sum() * site.grid.cell_ha:.1f} ha")
     m = base_map(site, height)
     shown = drone_change_display(cls)
@@ -1035,9 +1038,12 @@ def drone_change_block(key: str, height: int = 520):
     add_boundary(m, boundary_gdf)
     show_map(m, key=f"chg-{key}-{lo}-{hi}", height=height)
     class_legend(set(np.unique(shown)))
-    st.caption(f"From the drone images of {label(lo)} and {label(hi)}. A place counts as vegetated when at least half "
-               f"of it is green, averaged over about 5 m; denser or thinner means vegetated in both years with the "
-               f"green share up or down by {S.DENSER_STEP_PCT} points or more.")
+    if rf_both:
+        st.caption(f"From the drone images of {label(lo)} and {label(hi)}, classified with Random Forest.")
+    else:
+        st.caption(f"From the drone images of {label(lo)} and {label(hi)}. A place counts as vegetated when at least "
+                   f"half of it is green, averaged over about 5 m; denser or thinner means vegetated in both years "
+                   f"with the green share up or down by {S.DENSER_STEP_PCT} points or more.")
 
 
 DEFAULT_VEG_NDVI = 0.57   # matched to the drone's vegetated area at Awba Dam (two flights); used where no match exists
@@ -1052,7 +1058,7 @@ def veg_ndvi_threshold(site_key: str, cache_key: str) -> float:
     for f in flights:
         nd = ndvi_on_grid(site_key, f, cache_key)
         if nd is not None:
-            pairs.append((nd, S.vegetated(site.cover[f], land, site.grid.res)))
+            pairs.append((nd, S.vegetation_mask(site, f, land)))
     if len(pairs) < 2:
         return DEFAULT_VEG_NDVI
     best, best_err = DEFAULT_VEG_NDVI, None
@@ -1171,7 +1177,7 @@ def page_change():
     rows = []
     for mo in sorted({lo, hi} | ({mid} if mid else set())):
         if mo in site.cover:
-            veg = float((S.vegetated(site.cover[mo], land, site.grid.res) & land).sum() * site.grid.cell_ha)
+            veg = float(S.vegetation_mask(site, mo, land).sum() * site.grid.cell_ha)
             src = "Drone"
         else:
             nd = ndvi_on_grid(site_key, mo, f"{site_key}-{boundary_name}")
@@ -1181,7 +1187,8 @@ def page_change():
                      "Vegetation (% of land)": round(100 * veg / land_ha, 1) if land_ha else None,
                      "Water (ha, satellite)": sat_water_ha(mo)})
     df = change_table(rows)
-    change_metrics(df, lambda r: ("Drone image: at least half of the ground green, averaged over about 5 m."
+    change_metrics(df, lambda r: (("Drone image, Random Forest classification." if site.rf else
+                                   "Drone image: at least half of the ground green, averaged over about 5 m.")
                                   if r["Source"] == "Drone" else
                                   f"Satellite: NDVI of {t:.2f} or more, the level that matches the drone's "
                                   "vegetated area on the flight dates."))
@@ -1832,6 +1839,8 @@ def page_add_site():
 
 
 REFERENCES = [
+    ("Breiman, L. (2001). Random forests. Machine Learning, 45(1), 5-32.", "10.1023/A:1010933404324",
+     "Random Forest classification of the drone images (vegetation, no vegetation, water)"),
     ("Woebbecke, D. M., Meyer, G. E., Von Bargen, K., & Mortensen, D. A. (1995). Color indices for weed "
      "identification under various soil, residue, and lighting conditions. Transactions of the ASAE, 38(1), 259-269.",
      "10.13031/2013.27838", "Excess Green index (drone vegetation cover and change, seedlings)"),
@@ -1906,10 +1915,10 @@ def page_about():
 - **Plants once the canopy has closed** (Dec 2026): crowns touch, so most plants can no longer be picked out
   one by one. The plants mapped in Nov 2022 whose spot is still green are carried forward, plus the trees and
   plants picked out in Dec 2026 that were not mapped in Nov 2022.
-- **Change**: from the drone images. The share of green pixels is averaged over about 5 m; a place is vegetated
-  when that share is 50% or more. Became vegetated / lost vegetation compare the two flights; denser or thinner
-  means vegetated in both with the share up or down by 25 points or more; the rest of the site is shown as
-  vegetated in both years, not vegetated in either year, or water. The year between the flights (Dec 2024)
+- **Vegetation map**: Random Forest classification (500 trees) of the drone images into vegetation, no
+  vegetation and water, using the RGB bands, Excess Green and 5 m texture, trained on the labelled reference points.
+- **Change**: post-classification comparison of the two drone flights: new vegetation, lost vegetation,
+  vegetation in both years, no vegetation in either year, and water. The year between the flights (Dec 2024)
   comes from the satellite: vegetated where NDVI is at or above the level that reproduces the drone's vegetated
   area at the two flights.
 - **Plantable ground**: open ground in a dry-season flight (when grass is brown), away from water and from every
@@ -1956,15 +1965,13 @@ the drone image at 0.5 m: a cell is open when under {OPEN_MAX_PCT}% of it is gre
         return
     acc = ROOT / "accuracy" / site_key / "accuracy_results.csv"
     if acc.exists():
-        st.markdown("**Accuracy of the vegetation maps** (stratified random sample of 300 points, 50 per class per "
-                    "flight, labelled independently on the drone images; area-weighted estimates with 95% intervals, "
-                    "Olofsson et al. 2014)")
+        st.markdown("**Accuracy of the vegetation maps** (Random Forest; stratified random sample of 300 points, "
+                    "50 per class per flight, labelled independently on the drone images; 5-fold spatial "
+                    "cross-validation; area-weighted overall accuracy with 95% interval, Olofsson et al. 2014)")
         t = pd.read_csv(acc)
         t["Flight"] = t["Flight"].map(lambda f_: short(f_))
         st.dataframe(t.fillna(""), hide_index=True, use_container_width=True)
-        st.caption("Vegetation means green vegetation (at least half of the ground green over about 5 m); dry grass and "
-                   "leafless shrubs count as no vegetation. In Dec 2026 about 5 ha of the reservoir covered by floating "
-                   "plants is outside the three sampled classes.")
+        st.caption("Vegetation means green vegetation; dry grass and leafless shrubs count as no vegetation.")
     rows = pd.DataFrame([{"Flight": label(f),
                           "Image detail (cm)": round(100 * site.summaries[f].get("source_resolution_m", np.nan), 1),
                           "Area covered (ha)": round(site.summaries[f].get("mapped_area_ha", np.nan), 1),
@@ -2095,6 +2102,24 @@ def sat_vegetated(month: str):
     return float((ok & (a >= DEFAULT_VEG_NDVI)).sum() * px), float(ok.sum() * px), info.get("water_ha")
 
 
+def sat_classes(month: str) -> dict | None:
+    """Mean NDVI and the area (ha) in each NDVI class on the 10 m satellite map, water left out."""
+    n = get_ndvi(site_key, month, f"{site_key}-{boundary_name}")
+    if n is None:
+        return None
+    a, g, info, _ = n
+    px = g.res ** 2 / 10_000
+    v = a[np.isfinite(a)]
+    return {"mean": float(v.mean()) if v.size else None, "dense": float((v >= NDVI_DENSE).sum() * px),
+            "moderate": float(((v >= NDVI_MODERATE) & (v < NDVI_DENSE)).sum() * px),
+            "sparse": float((v < NDVI_MODERATE).sum() * px), "land": float(v.size * px), "water": info.get("water_ha")}
+
+
+SAT_NOTE = ("Satellite-only site: vegetation is reported as NDVI and NDVI classes. A vegetation area needs a cut-off "
+            "calibrated for the site with drone images (as at Awba Dam), because typical NDVI differs between "
+            "vegetation types, for example savanna and plantation.")
+
+
 def page_sat_overview():
     months = ndvi_months()
     if not months:
@@ -2102,17 +2127,20 @@ def page_sat_overview():
                 "check back shortly.")
         return
     first, last = months[0], months[-1]
-    v0, vl = mean_ndvi(first), mean_ndvi(last)
-    g0, gl = sat_vegetated(first), sat_vegetated(last)
+    c0, cl = sat_classes(first), sat_classes(last)
+    v0, vl = c0["mean"], cl["mean"]
+    same = first == last
     c = st.columns(4)
     c[0].metric(f"Satellite NDVI {short(last)}", "-" if vl is None else f"{vl:.2f}",
-                None if v0 is None or vl is None or first == last else f"{vl - v0:+.2f} since {short(first)}",
+                None if v0 is None or vl is None or same else f"{vl - v0:+.2f} since {short(first)}",
                 help="Average NDVI of the site's land, dry season. 0 = bare ground, about 0.8 = dense green leaves.")
-    c[1].metric(f"Vegetation {short(last)}", f"{gl[0]:.1f} ha",
-                None if first == last else f"{gl[0] - g0[0]:+.1f} ha since {short(first)}",
-                help=f"10 m pixels with NDVI of {DEFAULT_VEG_NDVI} or more.")
-    c[2].metric(f"Vegetation share {short(last)}", f"{100 * gl[0] / gl[1]:.0f}%" if gl[1] else "-")
-    c[3].metric(f"Water {short(last)}", "-" if gl[2] is None else f"{gl[2]:.1f} ha",
+    c[1].metric(f"Dense vegetation {short(last)}", f"{cl['dense']:.0f} ha",
+                None if same else f"{cl['dense'] - c0['dense']:+.0f} ha since {short(first)}",
+                help=f"10 m pixels with NDVI of {NDVI_DENSE} or more.")
+    c[2].metric(f"Moderate vegetation {short(last)}", f"{cl['moderate']:.0f} ha",
+                None if same else f"{cl['moderate'] - c0['moderate']:+.0f} ha since {short(first)}",
+                help=f"NDVI {NDVI_MODERATE} to {NDVI_DENSE}.")
+    c[3].metric(f"Water {short(last)}", "-" if cl["water"] is None else f"{cl['water']:.1f} ha",
                 help="Open water from the satellite.")
     views = (["Slide to compare"] if first != last else []) + [f"NDVI {short(last)}"] + \
             ([f"NDVI {short(first)}"] if first != last else [])
@@ -2147,30 +2175,73 @@ def page_sat_change():
     if len(months) < 2:
         st.info("Change needs at least two dry seasons. More are added automatically each year.")
         return
+    rows = []
+    for mo in months:
+        c = sat_classes(mo)
+        rows.append({"Dry season": short(mo), "Mean NDVI": round(c["mean"], 3),
+                     f"Dense, NDVI {NDVI_DENSE}+ (ha)": round(c["dense"]),
+                     f"Moderate, {NDVI_MODERATE}-{NDVI_DENSE} (ha)": round(c["moderate"]),
+                     f"Sparse or bare, <{NDVI_MODERATE} (ha)": round(c["sparse"]),
+                     "Water (ha)": c["water"]})
+    df = pd.DataFrame(rows)
+    df["Change in mean NDVI"] = df["Mean NDVI"].diff().round(3)
     mid = middle_month(months)
     picks = sorted({months[0], months[-1]} | ({mid} if mid else set()))
-    rows = []
-    for mo in picks:
-        v, land, w = sat_vegetated(mo)
-        rows.append({"Year": short(mo), "Source": "Satellite", "Vegetation (ha)": round(v, 1),
-                     "Vegetation (% of land)": round(100 * v / land, 1) if land else None, "Water (ha, satellite)": w})
-    df = change_table(rows)
-    change_metrics(df, lambda r: f"Sentinel-2 10 m pixels with NDVI of {DEFAULT_VEG_NDVI} or more.")
-    views = {}
-    for a, b in ndvi_pairs(picks):
-        views[f"Vegetation {short(a)} to {short(b)}"] = ("sat", a, b)
-    for a, b in ndvi_pairs(months):
-        views[f"NDVI {short(a)} to {short(b)}"] = ("ndvi", a, b)
+    cols = st.columns(len(picks))
+    for col, mo in zip(cols, picks):
+        r = df[df["Dry season"] == short(mo)].iloc[0]
+        base = df.iloc[0]["Mean NDVI"]
+        col.metric(f"Mean NDVI {short(mo)}", f"{r['Mean NDVI']:.2f}",
+                   None if mo == months[0] else f"{r['Mean NDVI'] - base:+.2f} since {short(months[0])}")
+    views = {f"NDVI {short(a)} to {short(b)}": (a, b) for a, b in ndvi_pairs(months)}
     names = list(views)
     view = st.segmented_control("Change map", names, default=names[0], key="sat-only-change",
                                 label_visibility="collapsed") or names[0]
-    kind, a, b = views[view]
-    if kind == "sat":
-        sat_veg_change_view(a, b, DEFAULT_VEG_NDVI, "sat-only")
-    else:
-        ndvi_change_view(a, b, "sat-only")
-    vegetated_chart(df)
-    show_change_table(df)
+    ndvi_change_view(*views[view], "sat-only")
+    fig = go.Figure()
+    for name, col in [(f"Dense, NDVI {NDVI_DENSE}+ (ha)", "#1f6b45"), (f"Moderate, {NDVI_MODERATE}-{NDVI_DENSE} (ha)", "#7cc36a"),
+                      (f"Sparse or bare, <{NDVI_MODERATE} (ha)", "#d9c58f")]:
+        fig.add_bar(x=df["Dry season"], y=df[name], name=name.split(" (")[0], marker_color=col)
+    fig.update_layout(barmode="stack", height=320, margin=dict(l=10, r=10, t=40, b=10), yaxis_title="ha",
+                      title="NDVI classes by dry season", legend=dict(orientation="h", y=1.15, x=1, xanchor="right"))
+    st.plotly_chart(fig, use_container_width=True)
+    show = df.copy()
+    show["Change in mean NDVI"] = ["-" if pd.isna(v) else f"{v:+.3f}" for v in df["Change in mean NDVI"]]
+    st.dataframe(show, hide_index=True, use_container_width=True)
+    st.caption(SAT_NOTE + " Year-to-year differences also follow rainfall and dry-season fires.")
+
+
+def page_sat_downloads():
+    import io
+    import zipfile
+
+    st.subheader("Downloads")
+    months = ndvi_months()
+    rows = []
+    for mo in months:
+        c = sat_classes(mo)
+        rows.append({"dry_season": mo, "mean_ndvi": round(c["mean"], 4), "dense_ha": round(c["dense"], 1),
+                     "moderate_ha": round(c["moderate"], 1), "sparse_or_bare_ha": round(c["sparse"], 1),
+                     "water_ha": c["water"]})
+    table = pd.DataFrame(rows)
+    st.download_button("NDVI summary by dry season (CSV)", table.to_csv(index=False), f"ndvi_by_year_{site_key}.csv",
+                       "text/csv", type="primary")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for mo in months:
+            p = ndvi_path(site_key, mo)
+            if p is not None and Path(p).exists():
+                z.write(p, f"ndvi_{mo}.tif")
+        z.writestr("ndvi_by_year.csv", table.to_csv(index=False))
+        z.writestr("site_boundary.geojson", boundary_gdf.to_crs(4326).to_json())
+        z.writestr("README.txt", f"GeoForest data package: {site_title(site_key)}\n\n"
+                   "ndvi_<YYYY-MM>.tif : Sentinel-2, 10 m, one per dry season. Band 1 NDVI, band 2 number of clear looks,\n"
+                   "  band 3 share of looks that are water, band 4 median MNDWI (water where above -0.2).\n"
+                   "ndvi_by_year.csv : mean NDVI and area in each NDVI class (dense 0.6+, moderate 0.4-0.6, sparse <0.4).\n"
+                   "site_boundary.geojson : the site boundary (WGS 84).\n")
+    st.download_button("Map package (zip: NDVI GeoTIFF for every dry season, table, boundary)", buf.getvalue(),
+                       f"GeoForest_{site_key}_satellite.zip", "application/zip")
+    st.dataframe(table, hide_index=True, use_container_width=True)
 
 
 def page_sat_about():
@@ -2180,10 +2251,11 @@ This site is monitored by **satellite only** (no drone images). Each dry season 
 is made automatically: the median of the clear scenes within about 45 days, on 10 m pixels.
 
 - **NDVI** = (near-infrared - red) / (near-infrared + red): about 0 for bare ground, about 0.8 for dense green leaves.
-- **Vegetated**: NDVI of {DEFAULT_VEG_NDVI} or more, the level that reproduces the drone-mapped vegetated area at the
-  Awba Dam site.
+- **NDVI classes**: dense (0.6 or more), moderate (0.4 to 0.6), sparse or bare (below 0.4). A vegetation area in
+  hectares needs a cut-off calibrated for the site with drone images (as at Awba Dam), because typical NDVI differs
+  between vegetation types.
 - **Water**: median MNDWI (green and shortwave-infrared bands) above -0.2.
-- **Change**: vegetated in one dry season and not the other.
+- **Change**: difference in NDVI between two dry seasons; greener or less green by 0.1 or more.
 
 Tree counts, plantable ground and seedling numbers need drone images. To add them, add a drone image link to this
 site (Add a site, "Drone and satellite").
@@ -2193,7 +2265,7 @@ site (Add a site, "Drone and satellite").
 
 if SAT_ONLY:
     {"Overview": page_sat_overview, "Change analysis": page_sat_change, "Vegetation indices": page_indices,
-     "Add a site": page_add_site, "About and methods": page_sat_about}[page]()
+     "Downloads": page_sat_downloads, "Add a site": page_add_site, "About and methods": page_sat_about}[page]()
 else:
     {
         "Overview": page_overview, "Map": page_map, "Change analysis": page_change, "Trees and species": page_trees,
