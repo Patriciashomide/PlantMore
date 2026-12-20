@@ -1608,6 +1608,46 @@ def page_downloads():
                "field plots.")
 
 
+DEFAULT_REPO = "Patriciashomide/PlantMore"
+
+
+def github_settings():
+    """(token, repo, problem) from the app's secrets. Accepts a [github] section with token/repo, or a top-level
+    GITHUB_TOKEN / github_token (+ optional GITHUB_REPO). Never shows a secret's value."""
+    try:
+        sec = {k: st.secrets[k] for k in st.secrets.keys()}
+    except Exception:
+        return None, None, "No secrets are set for this app (Streamlit Cloud: Manage app, Settings, Secrets)."
+    token = repo = None
+    g = sec.get("github") or sec.get("GITHUB")
+    if hasattr(g, "get"):
+        token = g.get("token") or g.get("TOKEN")
+        repo = g.get("repo") or g.get("REPO")
+    token = token or sec.get("GITHUB_TOKEN") or sec.get("github_token")
+    repo = repo or sec.get("GITHUB_REPO") or sec.get("github_repo") or DEFAULT_REPO
+    if not token:
+        names = ", ".join(sorted(sec)) or "none"
+        return None, None, ("No GitHub token found in the app's secrets (secret names found: " + names + "). "
+                            "Write it as:  [github]  token = \"...\"  repo = \"" + DEFAULT_REPO + "\".")
+    repo = str(repo).strip().removeprefix("https://github.com/").removesuffix(".git").strip("/")
+    return str(token).strip(), repo, None
+
+
+def github_error(e, repo: str) -> str:
+    code = getattr(e, "code", None)
+    if code == 401:
+        return "the token was refused (401): it is wrong or has expired. Make a new one."
+    if code == 403:
+        return ("the token has no permission to write (403). In the token settings give it Repository access to "
+                f"{repo} and Contents: Read and write.")
+    if code == 404:
+        return (f"the repository '{repo}' was not found (404): check the repo name in the secrets, and that the token's "
+                "Repository access includes it.")
+    if code == 422:
+        return "GitHub refused the file (422): a site with this name may already exist."
+    return f"{type(e).__name__}: {e}"
+
+
 def page_add_site():
     from plantmore.sites import commit_files, package_zip, parse_drive_link, site_files
 
@@ -1664,17 +1704,16 @@ def page_add_site():
     if slug in existing:
         st.error(f"A site called '{slug}' already exists. Choose another name.")
         return
-    token, repo = None, None
-    try:
-        token, repo = st.secrets["github"]["token"], st.secrets["github"]["repo"]
-    except Exception:
-        pass
+    token, repo, problem = github_settings()
+    if problem:
+        st.warning(problem)
     if token and repo:
         try:
             commit_files(files, repo, token, f"Add site {title}")
-            st.success(f"Site '{title}' added. Processing has started; it appears in the Forest Name list when done.")
+            st.success(f"Site '{title}' added to {repo}. Processing has started; it appears in the Forest Name "
+                       "list when done (satellite-only sites after the satellite run, usually within the hour).")
         except Exception as e:
-            st.error(f"Could not save the site to GitHub ({e}). Use the download below instead.")
+            st.error(f"Could not save the site to GitHub: {github_error(e, repo)} Use the download below instead.")
             token = None
     if not (token and repo):
         st.download_button("Download the site folder (zip)", package_zip(files), f"site_{slug}.zip", "application/zip",
@@ -1813,6 +1852,17 @@ the drone image at 0.5 m: a cell is open when under {OPEN_MAX_PCT}% of it is gre
     references_block()
     if site is None:
         return
+    acc = ROOT / "accuracy" / site_key / "accuracy_results.csv"
+    if acc.exists():
+        st.markdown("**Accuracy of the vegetation maps** (stratified random sample of 300 points, 50 per class per "
+                    "flight, labelled independently on the drone images; area-weighted estimates with 95% intervals, "
+                    "Olofsson et al. 2014)")
+        t = pd.read_csv(acc)
+        t["Flight"] = t["Flight"].map(lambda f_: short(f_))
+        st.dataframe(t.fillna(""), hide_index=True, use_container_width=True)
+        st.caption("Vegetation means green vegetation (at least half of the ground green over about 5 m); dry grass and "
+                   "leafless shrubs count as no vegetation. In Dec 2026 about 5 ha of the reservoir covered by floating "
+                   "plants is outside the three sampled classes.")
     rows = pd.DataFrame([{"Flight": label(f),
                           "Image detail (cm)": round(100 * site.summaries[f].get("source_resolution_m", np.nan), 1),
                           "Area covered (ha)": round(site.summaries[f].get("mapped_area_ha", np.nan), 1),
