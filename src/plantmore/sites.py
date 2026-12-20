@@ -188,6 +188,62 @@ def commit_files(files: dict[str, bytes], repo: str, token: str, message: str, b
     return written
 
 
+def github_list(repo: str, token: str, path: str, branch: str = "main", opener=None) -> list[str]:
+    """Names in a folder of a GitHub repository ([] if it does not exist yet)."""
+    import urllib.error
+    import urllib.request
+
+    opener = opener or urllib.request.urlopen
+    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/contents/{path}?ref={branch}",
+                                 headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                                          "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "geoforest"})
+    try:
+        with opener(req, timeout=15) as r:
+            data = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return []
+        raise
+    return [d["name"] for d in data] if isinstance(data, list) else []
+
+
+def delete_site(slug: str, repo: str, token: str, branch: str = "main", opener=None) -> int:
+    """Remove sites/<slug>/ and results/<slug>/ from the repository in one commit (Git data API).
+    Returns the number of files removed."""
+    import urllib.request
+
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug or ""):
+        raise ValueError("not a site name")
+    opener = opener or urllib.request.urlopen
+    base = f"https://api.github.com/repos/{repo}"
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+               "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "geoforest"}
+
+    def call(url, data=None, method="GET"):
+        req = urllib.request.Request(url, data=None if data is None else json.dumps(data).encode(),
+                                     headers=headers, method=method)
+        with opener(req) as r:
+            return json.loads(r.read())
+
+    head = call(f"{base}/git/ref/heads/{branch}")["object"]["sha"]
+    tree_sha = call(f"{base}/git/commits/{head}")["tree"]["sha"]
+    tree = call(f"{base}/git/trees/{tree_sha}?recursive=1")
+    if tree.get("truncated"):
+        raise RuntimeError("repository tree too large to edit in one step")
+    prefixes = (f"sites/{slug}/", f"results/{slug}/")
+    blobs = [e for e in tree["tree"] if e["type"] == "blob"]
+    keep = [{"path": e["path"], "mode": e["mode"], "type": "blob", "sha": e["sha"]}
+            for e in blobs if not e["path"].startswith(prefixes)]
+    removed = len(blobs) - len(keep)
+    if removed == 0:
+        return 0
+    new_tree = call(f"{base}/git/trees", {"tree": keep}, "POST")["sha"]
+    commit = call(f"{base}/git/commits", {"message": f"Remove site {slug}", "tree": new_tree, "parents": [head]},
+                  "POST")["sha"]
+    call(f"{base}/git/refs/heads/{branch}", {"sha": commit}, "PATCH")
+    return removed
+
+
 def merge_results(incoming: str | Path, results_root: str | Path = "results", sites_root: str | Path = "sites",
                   log=print) -> list[str]:
     """Move processed flights from incoming/<site>/<flight>/ into results/, then for each touched site
