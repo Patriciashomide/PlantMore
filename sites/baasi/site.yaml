@@ -1,0 +1,6 @@
+title: baasi
+sources: satellite
+satellite:
+  every_dry_season: true
+  from: 2019
+created: '2026-12-20'
