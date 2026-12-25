@@ -1,4 +1,4 @@
-0 scenes with cloud cover < 70% between 2026-12-23 and 2026-12-24
+0 scenes with cloud cover < 70% between 2026-12-23 and 2026-12-25
 0 clear scenes kept, 0 errors
 0 new dates, 227 total -> results/baasi/s2_ndvi.csv
 {"dates": 227, "out": "results/baasi/s2_ndvi.csv"}
